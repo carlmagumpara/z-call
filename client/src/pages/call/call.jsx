@@ -18,6 +18,7 @@ function Call() {
   const {
     pc,
     local_stream,
+    local_stream_ref,
     video_enabled,
     audio_enabled,
     screen_sharing,
@@ -28,6 +29,9 @@ function Call() {
     setMediaStatus
   } = useVideoCall();
   const pendingCandidates = useRef({});
+  // Per-peer perfect-negotiation flags (glare / ignored offers).
+  const negotiationRef = useRef({});
+  const reconnectingRef = useRef({});
   const selectedRef = useRef(null);
   const selectedTrackRef = useRef(null);
   const [selected, setSelected] = useState(null);
@@ -41,6 +45,8 @@ function Call() {
     if (!local_stream) initializeLocalStream();
   }, []);
 
+  const play = el => el?.play?.().catch(() => {});
+
   const updateRemoteStreams = (peerId, remoteStream) => {
     if (!remoteStream) return;
     const videoTrack = remoteStream.getVideoTracks()[0];
@@ -50,9 +56,11 @@ function Call() {
 
     if (remoteVideoEl && videoTrack && remoteVideoEl.srcObject?.getVideoTracks?.()[0] !== videoTrack) {
       remoteVideoEl.srcObject = new MediaStream([videoTrack]);
+      play(remoteVideoEl);
     }
     if (remoteAudioEl && audioTrack && remoteAudioEl.srcObject?.getAudioTracks?.()[0] !== audioTrack) {
       remoteAudioEl.srcObject = new MediaStream([audioTrack]);
+      play(remoteAudioEl);
     }
   };
 
@@ -62,6 +70,7 @@ function Call() {
     const localVideoEl = document.getElementById("local");
     if (localVideoEl && local_stream && localVideoEl.srcObject !== local_stream) {
       localVideoEl.srcObject = local_stream;
+      play(localVideoEl);
     }
 
     const selectedVideoEl = document.getElementById('selected');
@@ -72,6 +81,7 @@ function Call() {
         // No peer focused: speaker view shows your own camera.
         if (local_stream && selectedVideoEl.srcObject !== local_stream) {
           selectedVideoEl.srcObject = local_stream;
+          play(selectedVideoEl);
         }
         selectedTrackRef.current = null;
       } else {
@@ -80,6 +90,7 @@ function Call() {
         if (track !== selectedTrackRef.current) {
           selectedTrackRef.current = track;
           selectedVideoEl.srcObject = track ? new MediaStream([track]) : null;
+          play(selectedVideoEl);
         }
       }
     }
@@ -91,6 +102,11 @@ function Call() {
   }, [local_stream, layout, users, selected, streamsVersion]);
 
   useEffect(() => {
+    const myId = () => socket.id;
+    // A pair always has opposite roles, so on offer glare one side yields.
+    const isPolite = peerId => Boolean(myId()) && myId() > peerId;
+    const stateFor = peerId =>
+      negotiationRef.current[peerId] || (negotiationRef.current[peerId] = {});
 
     const onTrack = (event, peerId) => {
       console.log('new track added: ', peerId);
@@ -109,8 +125,142 @@ function Call() {
       }
     };
 
+    // Make sure every peer connection carries the current camera/mic tracks.
+    // A connection created before getUserMedia resolves would otherwise have
+    // no video sender at all, which shows up as a black tile on the other end.
+    const syncLocalTracks = conn => {
+      const stream = local_stream_ref.current;
+      if (!stream || conn.signalingState === 'closed') return;
+
+      const senders = conn.getSenders();
+      ['audio', 'video'].forEach(kind => {
+        const track = stream.getTracks().find(item => item.kind === kind);
+        if (!track) return;
+
+        const sender = senders.find(item => item.track?.kind === kind);
+        if (sender) {
+          if (sender.track !== track) sender.replaceTrack(track);
+        } else {
+          // addTrack schedules `negotiationneeded`, which sends an offer.
+          conn.addTrack(track, stream);
+        }
+      });
+    };
+
+    const flushCandidates = async peerId => {
+      const conn = pc.current[peerId];
+      const queued = pendingCandidates.current[peerId] || [];
+      delete pendingCandidates.current[peerId];
+
+      for (const candidate of queued) {
+        try {
+          await conn?.addIceCandidate(new RTCIceCandidate(candidate));
+        } catch (err) {
+          console.error("Error adding queued ICE candidate", err);
+        }
+      }
+    };
+
+    const ensurePeerConnection = peerId => {
+      const existing = pc.current[peerId];
+      if (existing && existing.signalingState !== 'closed') {
+        syncLocalTracks(existing);
+        return existing;
+      }
+      if (existing) {
+        existing.close();
+        delete pc.current[peerId];
+      }
+
+      const conn = new RTCPeerConnection(iceConfig);
+      pc.current[peerId] = conn;
+
+      // Implicit createOffer: if both peers negotiate at once the glare-safe
+      // handlers below resolve it instead of leaving both without an answer.
+      conn.onnegotiationneeded = async () => {
+        const state = stateFor(peerId);
+        try {
+          state.makingOffer = true;
+          await conn.setLocalDescription();
+          socket.emit("offer", { to: peerId, sdp: conn.localDescription });
+        } catch (err) {
+          console.error("Error creating offer for", peerId, err);
+        } finally {
+          state.makingOffer = false;
+        }
+      };
+
+      conn.ontrack = event => onTrack(event, peerId);
+      conn.onicecandidate = event => onIceCandidate(event, peerId);
+      conn.oniceconnectionstatechange = () => onIceConnectionStateChange(conn, peerId);
+
+      syncLocalTracks(conn);
+      return conn;
+    };
+
+    const rebuildPeerConnection = peerId => {
+      console.log('rebuildPeerConnection', peerId);
+      const conn = pc.current[peerId];
+      if (conn) {
+        conn.onnegotiationneeded = null;
+        conn.ontrack = null;
+        conn.onicecandidate = null;
+        conn.oniceconnectionstatechange = null;
+        conn.close();
+        delete pc.current[peerId];
+      }
+      delete pendingCandidates.current[peerId];
+      delete negotiationRef.current[peerId];
+      ensurePeerConnection(peerId);
+    };
+
+    const stopReconnect = peerId => {
+      delete reconnectingRef.current[peerId];
+    };
+
+    const attemptReconnect = (peerId, retries = 5, delay = 2000) => {
+      if (reconnectingRef.current[peerId]) return;
+      reconnectingRef.current[peerId] = true;
+      console.log(`Attempting reconnect to ${peerId}, retries left: ${retries}`);
+      const conn = pc.current[peerId];
+
+      if (!conn || conn.signalingState === 'closed' ||
+          conn.iceConnectionState === 'failed') {
+        stopReconnect(peerId);
+        return rebuildPeerConnection(peerId);
+      }
+      if (retries <= 0) {
+        stopReconnect(peerId);
+        return rebuildPeerConnection(peerId);
+      }
+
+      try {
+        // Triggers negotiationneeded, so the restart travels through the same
+        // glare-safe offer/answer path as the first connection.
+        conn.restartIce();
+        setTimeout(() => {
+          const current = pc.current[peerId];
+          // Stop as soon as ICE recovers; no need to keep restarting it.
+          if (!current || ['new', 'checking', 'connected', 'completed']
+            .includes(current.iceConnectionState)) {
+            return stopReconnect(peerId);
+          }
+          stopReconnect(peerId);
+          attemptReconnect(peerId, retries - 1, delay);
+        }, delay);
+      } catch (err) {
+        stopReconnect(peerId);
+        console.error("ICE restart failed, rebuilding connection", err);
+        rebuildPeerConnection(peerId);
+      }
+    };
+
     const onIceConnectionStateChange = (newPc, peerId) => {
       console.log("ICE state:", newPc.iceConnectionState);
+      if (newPc.iceConnectionState === "connected" ||
+          newPc.iceConnectionState === "completed") {
+        stopReconnect(peerId);
+      }
       if (newPc.iceConnectionState === "failed" ||
           newPc.iceConnectionState === "disconnected") {
         console.warn("Connection failed with", peerId);
@@ -118,149 +268,75 @@ function Call() {
       }
     };
 
-    const attemptReconnect = async (peerId, retries = 10, delay = 1000) => {
-      console.log(`Attempting reconnect to ${peerId}, retries left: ${retries}`);
-      const conn = pc.current[peerId];
-      const state = conn?.iceConnectionState;
+    const handleOffer = async ({ from, sdp }) => {
+      console.log('handleOffer', from);
+      // Create the connection here too: an offer can arrive before the users
+      // effect had a chance to set one up.
+      const conn = ensurePeerConnection(from);
+      const description = new RTCSessionDescription(sdp);
+      const state = stateFor(from);
+      const readyForOffer =
+        !state.makingOffer &&
+        (conn.signalingState === 'stable' || state.settingRemoteAnswer);
+      const offerCollision = description.type === 'offer' && !readyForOffer;
 
-      if (!conn || ["closed", "disconnected", "failed"].includes(state)) {
-        return rebuildPeerConnection(peerId);
-      }
-
-      if (retries <= 0) {
-        console.log("Failed to reconnect", peerId);
-        return rebuildPeerConnection(peerId);
+      state.ignoreOffer = !isPolite(from) && offerCollision;
+      if (state.ignoreOffer) {
+        // Candidates belonging to an ignored offer must be ignored as well.
+        delete pendingCandidates.current[from];
+        return;
       }
 
       try {
-        const offer = await conn.createOffer({ iceRestart: true });
-        await conn.setLocalDescription(offer);
-        socket.emit("offer", { to: peerId, sdp: offer });
-        console.log("ICE restart triggered for", peerId);
+        state.settingRemoteAnswer = description.type === 'answer';
+        await conn.setRemoteDescription(description);
+        state.settingRemoteAnswer = false;
+        await flushCandidates(from);
+        await conn.setLocalDescription(); // implicit answer for an offer
+        socket.emit("answer", { to: from, sdp: conn.localDescription });
       } catch (err) {
-        console.error("ICE restart failed, rebuilding connection", err);
-        return rebuildPeerConnection(peerId);
-      }
-
-      setTimeout(() => attemptReconnect(peerId, retries - 1, delay), delay);
-    };
-
-    const createPeerConnection = (peerId) => {
-      console.log('createPeerConnection', peerId);
-
-      if (pc.current[peerId]) return;
-      const newPc = new RTCPeerConnection(iceConfig);
-      pc.current[peerId] = newPc;
-      local_stream?.getTracks().forEach(track => newPc.addTrack(track, local_stream));
-      newPc.ontrack = (event) => onTrack(event, peerId);
-      newPc.onicecandidate = (event) => onIceCandidate(event, peerId);
-      newPc.oniceconnectionstatechange = () => onIceConnectionStateChange(newPc, peerId);
-
-      console.log("Created RTCPeerConnection for:", peerId);
-    };
-
-    const startConnection = async (peerId) => {
-      console.log('startConnection', peerId);
-      createPeerConnection(peerId);
-      const conn = pc.current[peerId];
-      if (!conn) return;
-
-      const offer = await conn.createOffer();
-      await conn.setLocalDescription(offer);
-
-      socket.emit("offer", {
-        to: peerId,
-        sdp: offer
-      });
-    };
-
-    const rebuildPeerConnection = async (peerId) => {
-      console.log('rebuildPeerConnection', peerId);
-      if (pc.current[peerId]) {
-        pc.current[peerId].close();
-        delete pc.current[peerId];
-      }
-      await startConnection(peerId);
-    };
-
-    const handleOffer = async ({ from, sdp }) => {
-      console.log('handleOffer', from);
-      const conn = pc.current[from] || new RTCPeerConnection(iceConfig);
-      if (!pc.current[from]) {
-        pc.current[from] = conn;
-        local_stream?.getTracks().forEach(track => conn.addTrack(track, local_stream));
-        conn.ontrack = (event) => onTrack(event, from);
-        conn.onicecandidate = (event) => onIceCandidate(event, from);
-        conn.oniceconnectionstatechange = () => onIceConnectionStateChange(conn, from);
-      }
-
-      await conn.setRemoteDescription(new RTCSessionDescription(sdp));
-      const answer = await conn.createAnswer();
-      await conn.setLocalDescription(answer);
-      socket.emit("answer", { to: from, sdp: answer });
-
-      if (pendingCandidates.current[from]) {
-        for (const candidate of pendingCandidates.current[from]) {
-          try {
-            await conn.addIceCandidate(new RTCIceCandidate(candidate));
-            console.log("Added queued ICE candidate from:", from);
-          } catch (err) {
-            console.error("Error adding queued candidate", err);
-          }
-        }
-        delete pendingCandidates.current[from];
+        state.settingRemoteAnswer = false;
+        console.error("Error handling offer from", from, err);
       }
     };
 
     const handleAnswer = async ({ from, sdp }) => {
       console.log('handleAnswer', from);
       const conn = pc.current[from];
-      if (conn) {
-        try {
-          if (conn.signalingState === "have-local-offer") {
-            await conn.setRemoteDescription(new RTCSessionDescription(sdp));
-            console.log("Remote answer set for:", from);
-          } else {
-            console.warn("Skipping answer because state is", conn.signalingState);
-          }
-
-          if (pendingCandidates.current[from]) {
-            for (const candidate of pendingCandidates.current[from]) {
-              try {
-                await conn.addIceCandidate(new RTCIceCandidate(candidate));
-              } catch (err) {
-                console.error("Error adding queued candidate from answer handler", err);
-              }
-            }
-            delete pendingCandidates.current[from];
-          }
-        } catch (err) {
-          console.warn("Failed to set remote description for answer", from, err);
-        }
+      if (!conn) {
+        console.warn("No peer connection for answer from", from);
+        return;
+      }
+      const state = stateFor(from);
+      try {
+        state.settingRemoteAnswer = true;
+        await conn.setRemoteDescription(new RTCSessionDescription(sdp));
+        state.settingRemoteAnswer = false;
+        await flushCandidates(from);
+        console.log("Remote answer set for:", from);
+      } catch (err) {
+        state.settingRemoteAnswer = false;
+        console.error("Failed to set remote answer from", from, err);
       }
     };
 
     const handleIceCandidate = async ({ from, candidate }) => {
       console.log('handleIceCandidate', from);
+      const state = stateFor(from);
+      if (state.ignoreOffer) return;
+
       const conn = pc.current[from];
-      if (!conn) {
-        console.warn("Peer connection not found for ICE candidate from:", from);
+      if (!conn || !conn.remoteDescription) {
+        if (!pendingCandidates.current[from]) pendingCandidates.current[from] = [];
+        pendingCandidates.current[from].push(candidate);
+        console.log("Queued ICE candidate from:", from);
         return;
       }
 
-      if (conn.remoteDescription) {
-        try {
-          await conn.addIceCandidate(new RTCIceCandidate(candidate));
-          console.log("Added ICE candidate from:", from);
-        } catch (err) {
-          console.error("Error adding ICE candidate", err);
-        }
-      } else {
-        if (!pendingCandidates.current[from]) {
-          pendingCandidates.current[from] = [];
-        }
-        pendingCandidates.current[from].push(candidate);
-        console.log("Queued ICE candidate from:", from);
+      try {
+        await conn.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch (err) {
+        if (!state.ignoreOffer) console.error("Error adding ICE candidate", err);
       }
     };
 
@@ -272,12 +348,15 @@ function Call() {
       }));
     };
 
+    let connectTimer;
     if (local_stream && users.length > 1) {
-      setTimeout(() => {
+      // The new peer needs a moment to mount its call screen and register the
+      // signalling listeners before an offer arrives.
+      connectTimer = setTimeout(() => {
         users
-        .filter(item => item.socket_id !== socket_id)
-        .forEach(item => startConnection(item.socket_id));
-      }, 3000);
+          .filter(item => item.socket_id && item.socket_id !== myId())
+          .forEach(item => ensurePeerConnection(item.socket_id));
+      }, 500);
     }
 
     socket.on("offer", handleOffer);
@@ -286,12 +365,13 @@ function Call() {
     socket.on("media-status", handleMediaStatus);
 
     return () => {
+      clearTimeout(connectTimer);
       socket.off("offer", handleOffer);
       socket.off("answer", handleAnswer);
       socket.off("ice-candidate", handleIceCandidate);
       socket.off("media-status", handleMediaStatus);
     };
-  }, [users, local_stream]);
+  }, [users, local_stream, local_stream_ref, setMediaStatus]);
 
   useEffect(() => {
     Object.keys(pc.current || {}).forEach(peerId => {
@@ -300,6 +380,9 @@ function Call() {
         console.log('Peer removed: ', peerId);
         pc.current[peerId].close();
         delete pc.current[peerId];
+        delete pendingCandidates.current[peerId];
+        delete negotiationRef.current[peerId];
+        delete reconnectingRef.current[peerId];
       }
     });
   }, [users]);

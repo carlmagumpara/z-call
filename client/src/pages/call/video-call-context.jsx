@@ -342,6 +342,9 @@ function VideoCallProvider({ children }) {
         setAudioInputDeviceId,
         setAudioOutputDeviceId,
         local_stream,
+        // Always-current stream reference: async signalling handlers must add
+        // tracks even when the stream arrived after the peer connection.
+        local_stream_ref: localStreamRef,
         screen_sharing,
         layout,
         setScreenSharing,
