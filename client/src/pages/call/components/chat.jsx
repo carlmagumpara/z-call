@@ -1,16 +1,22 @@
 import { useEffect } from 'react';
 import { useChat } from '@/hooks/use-chat';
 import ChatLayout from '@/components/chat/chat-layout';
-import { ChatSidebar, ChatConversation } from '@/components/chat/chat-views';
+import ChatRoom from '@/components/chat/chat-views';
 
-/** In-call drawer built from the same chat components as the /chat page. */
+/** In-call drawer: one ephemeral chat shared by everyone in this call. */
 function ChatPanel({ open, onClose }) {
-  const { endConversation } = useChat();
+  const { setOpen, clearMessages } = useChat();
 
   useEffect(() => {
+    setOpen(open);
     if (!open) return undefined;
-    return () => endConversation();
-  }, [open, endConversation]);
+
+    // Closing the drawer ends the chat session: messages are never restored.
+    return () => {
+      clearMessages();
+      setOpen(false);
+    };
+  }, [open, setOpen, clearMessages]);
 
   if (!open) return null;
 
@@ -19,13 +25,10 @@ function ChatPanel({ open, onClose }) {
       className="fixed inset-0 z-[55] flex justify-end bg-surface-overlay p-3 backdrop-blur-sm max-[760px]:p-0"
       role="dialog"
       aria-modal="true"
-      aria-label="Chat"
+      aria-label="Call chat"
     >
-      <ChatLayout
-        className="h-full w-full max-w-[720px] shadow-prejoin-card"
-        sidebar={<ChatSidebar onClose={onClose} />}
-      >
-        <ChatConversation />
+      <ChatLayout className="h-full w-full max-w-[720px] shadow-prejoin-card">
+        <ChatRoom onClose={onClose} />
       </ChatLayout>
     </div>
   );

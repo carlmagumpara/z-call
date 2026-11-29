@@ -7,15 +7,18 @@ const PresenceContext = createContext();
 
 export const usePresence = () => useContext(PresenceContext);
 
+// Session storage (rather than local storage) gives each tab in the same
+// browser its own identity, so every participant in a call can chat as
+// themselves. Nothing is carried over once the tab is closed.
 function ensureIdentity() {
-  let user_id = localStorage.getItem('user_id');
-  let username = localStorage.getItem('username');
+  let user_id = sessionStorage.getItem('user_id');
+  let username = sessionStorage.getItem('username');
 
   if (!user_id || !username) {
     user_id = uuidv4();
     username = `${generateName()}_${Math.floor(Math.random() * 1000)}`.replace(/ /g, '_');
-    localStorage.setItem('user_id', user_id);
-    localStorage.setItem('username', username);
+    sessionStorage.setItem('user_id', user_id);
+    sessionStorage.setItem('username', username);
   }
 
   return { user_id, username };
@@ -62,8 +65,10 @@ function PresenceProvider({ children }) {
         user_id,
         username,
         setUserName: (name) => {
-          localStorage.setItem('username', name);
+          sessionStorage.setItem('username', name);
           setIdentity((current) => ({ ...current, username: name }));
+          // Refresh the server-side identity used as the chat sender name.
+          socket.emit('user_online', { user_id, username: name });
         },
         users,
       }}

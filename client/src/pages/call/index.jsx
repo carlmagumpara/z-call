@@ -10,7 +10,7 @@ function Index() {
   const { user_id, username } = usePresence();
 
   return (
-    <ChatProvider>
+    <ChatProvider roomId={room_id}>
       <VideoCallProvider>
         <RoomProvider
           roomId={room_id}

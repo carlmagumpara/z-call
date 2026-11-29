@@ -11,7 +11,6 @@ function Settings() {
   const { user_id, username, setUserName } = usePresence();
 
   const onSubmit = async (values) => {
-    localStorage.setItem("username", values.username);
     setUserName(values.username);
     handleClose();
   };

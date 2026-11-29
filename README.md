@@ -11,26 +11,24 @@ Peer-to-peer video/audio calls with a mesh WebRTC topology. The client is a Vite
 - No Redis, no adapter, no second server.
 - The server calls `listen()` only when not running on Vercel (`process.env.VERCEL`); on Vercel the exported server is driven directly by the platform. Calling `listen()` there breaks upgrades.
 
-## Chat (ephemeral, one-to-one)
+## Chat (ephemeral, in-call only)
 
-Chat lives **inside the video call only**. Open the **Chat** button in a call header to show the slide-over drawer with a connected-user sidebar and one-to-one conversations. There is no standalone chat page or top-level navigation entry.
+Chat lives **inside the video call only**. Open the **Chat** button in a call header to show the slide-over drawer. There is one conversation per call: everyone currently in the room sees the same messages and **anyone in the call can send** — no login, no recipient to select, no standalone chat page or top-level navigation entry.
 
-The drawer uses the existing shared Socket.IO connection and the generated `user_id` / `username` from the presence context (there is no separate login system), and the chat provider is mounted only while the call route is active. Messages are relayed to the two participants' in-memory user rooms and held **only in React state**. There is no database, no history endpoint, no `localStorage` copy, and no offline queue: refresh, leaving the call, or ending the conversation discards everything. A message to an offline user is dropped, never queued. Presence and active conversations likewise exist only in the server's memory and are re-registered on reconnect.
+The drawer uses the existing shared Socket.IO connection and the generated `user_id` / `username` from the presence context. Messages are broadcast to the Socket.IO room for that call and held **only in React state**. There is no database, no history endpoint, no `localStorage` copy, and no offline queue: refresh, leaving the call, or closing the drawer discards everything. Messages sent by someone in a different room are never delivered here.
 
 ### Events
 
 | Event | Direction | Payload | Purpose |
 | --- | --- | --- | --- |
 | `user_online` | client → server | `{ user_id, username }` | Register identity (existing presence event) |
-| `users:list` | both | request → `[{ user_id, username, socket_id }]` | Request / receive connected users |
-| `presence:update` | server → client | `{ user_id, username, online }` | Online/offline changes |
-| `conversation:join` | both | `{ peer_id }` → `{ conversation_id, peer }` | Open a 1:1 conversation |
-| `conversation:leave` | client → server | `{ peer_id }` | End the active conversation |
-| `message:send` | client → server | `{ to, text }` | Send a live message |
-| `message:new` | server → client | `{ id, conversation_id, from, to, text, created_at }` | Deliver only to the two participants |
-| `typing:start`, `typing:stop` | both | `{ to }` → `{ from, conversation_id }` | Typing state |
+| `join` / `leave` | client → server | `{ room_id, user_id, username }` | Join / leave the call room (existing events) |
+| `chat:message` | client → server | `{ room_id, text }` | Send a message to everyone in the call |
+| `chat:message` | server → client | `{ id, room_id, from, username, text, created_at }` | Deliver to every socket in that room, including the sender |
+| `chat:typing` | client → server | `{ room_id, typing }` | Start / stop typing |
+| `chat:typing` | server → client | `{ user_id, username, typing }` | Typing state of another participant |
 
-The server derives the sender from the registered socket, never from a client-supplied `from` field, validates/rejects malformed ids and empty or oversized messages (4000 char limit), and drops any message whose recipient is not online. All listeners are removed and conversation rooms left on unmount, so there is one socket per client session and no retained state after it ends.
+The server derives the sender from the socket that joined the call, never from a client payload, and rejects messages from sockets that are not in the room, empty text, and messages over 4000 characters. Nothing is persisted on either side; listeners are removed when the drawer closes or the call route unmounts.
 
 ## Deploy to Vercel
 
@@ -69,7 +67,7 @@ npm run dev:client      # Vite on http://localhost:5173
 
 Vite proxies `/api/socket-io` to the local server, so the client uses the same socket path in dev and production. `npm run build` builds the client exactly as Vercel does. `npm start` runs just the socket server. Use this two-terminal flow rather than `vercel dev` for websocket work — some Vercel CLI versions cannot proxy upgrades locally.
 
-To try chat, open the same room link (for example `http://localhost:5173/r/test-room`) in two different browser profiles (or one normal and one incognito window) — each gets its own generated identity. Join the call in both, open **Chat** in the call header, pick each other in the sidebar and send messages; reload either tab to confirm nothing is restored.
+To try chat, open the same room link (for example `http://localhost:5173/r/test-room`) in two different browser profiles (or one normal and one incognito window) — each gets its own generated identity. Join the call in both, open **Chat** in either header, and send a message: it appears for everyone in that call. Open a different room link in a third window to confirm messages do not cross rooms. Close and reopen the drawer, or reload a tab, to confirm nothing is restored.
 
 No extra environment variables or scripts are required for chat: it shares the existing socket path and the single Function. `VITE_SERVER_URL` / `VITE_SOCKET_PATH` / `CORS_ORIGIN` from the table above still apply if you split the deployment.
 
@@ -77,5 +75,5 @@ No extra environment variables or scripts are required for chat: it shares the e
 
 - Presence and rooms are held in memory in the single function instance. Vercel may create more than one instance under load or after a deploy, so state is **not** shared across instances. This is intentional ("single server only"); add the Redis adapter if you later need multi-instance consistency.
 - `settings.txt` is leftover Render configuration and is not used by the Vercel deployment.
-- There is no authentication or message persistence. Room IDs are capabilities — treat links as private. The chat identity is a generated id/name kept in browser storage only for the session; messages themselves are never stored anywhere.
+- There is no authentication or message persistence. Room IDs are capabilities — treat links as private. The identity is a generated id/name kept in per-tab session storage (so two tabs in one browser are two participants); anyone with the room link can chat there, and messages themselves are never stored anywhere.
 - Because chat state is per server instance, two clients connected to different Vercel instances will not see each other. This is intentional for the single-server design; a Redis adapter would be needed for multi-instance presence.
