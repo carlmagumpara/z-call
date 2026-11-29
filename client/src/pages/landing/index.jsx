@@ -133,7 +133,7 @@ function Landing() {
       <footer className="mx-auto mt-auto flex w-full max-w-1040 flex-wrap justify-between gap-3 border-t border-white/[0.07] pb-7 pt-[22px] text-[0.82rem] text-muted-dark">
         <span>zCall</span>
         <span>
-          Made with <IoHeart className="text-danger" /> by{' '}
+          Made with <IoHeart className="inline-block align-middle text-danger" /> by{' '}
           <a
             className="text-muted no-underline hover:text-ink"
             href="https://github.com/carlmagumpara"
